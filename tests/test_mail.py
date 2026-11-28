@@ -207,3 +207,63 @@ def test_attach_as_empty_keeps_file_name_and_sanitises(tmp_path):
     assert next(plain.iter_attachments()).get_filename() == "senior-backend.pdf"
     assert mailer.attachment_name(cv, "") == "senior-backend.pdf"
     assert mailer.attachment_name(cv, "../../etc/Jane CV") == "Jane CV.pdf"
+
+
+SAM = """Hi Bruno, thanks for replying. Can you tell me how many years of Flutter do
+you have, and which backend technologies have you used with it? Best, Sam
+
+On Sat, Nov 28, 2026 at 12:20 PM <bruno@gif.pt> wrote:
+
+> Hi Sam,
+>
+> Wednesday would work well for me. I'm available for a 30-minute
+> introductory call, so please feel free to send me a calendar invitation.
+>
+> Best regards,
+> Bruno Sousa
+"""
+
+
+def test_quoted_mail_is_dropped_before_the_model_and_the_escalation_check():
+    assert replies.strip_quoted(SAM).endswith("Best, Sam") and "Wednesday" not in replies.strip_quoted(SAM)
+    assert replies.strip_quoted("Yes.\n\n-----Original Message-----\nFrom: x\nsalary?") == "Yes."
+    assert replies.strip_quoted("Thanks!\nOn Mon, 1 Jan 2026 at 10:00, Bruno Sousa <b@x.pt>\nwrote:\n> hi") == "Thanks!"
+    assert replies.strip_quoted("> only quoted") == "> only quoted"            # never returns nothing
+    assert replies.strip_quoted("Plain question? On Monday we start.") == "Plain question? On Monday we start."
+
+
+class Spy(FakeLLM):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.seen = []
+
+    def complete_json(self, system, user):
+        self.seen.append((system, user))
+        return super().complete_json(system, user)
+
+
+def test_a_factual_question_is_drafted_even_if_the_classifier_is_cautious(cfg):
+    conn = db.connect(":memory:")
+    _setup_sent(conn)
+    replies.store_if_reply(conn, replies.parse_incoming(_raw_reply(SAM)))
+    llm = Spy(classify={"category": "screening_questions", "summary": "asks years of Flutter", "needs_candidate_decision": True})
+    assert replies.process(conn, cfg, llm)["draft_ready"] == 1
+    sent_to_classifier = next(u for s, u in llm.seen if "triage replies" in s)
+    assert "Wednesday" not in sent_to_classifier and "Flutter" in sent_to_classifier
+
+
+def test_a_quoted_salary_question_does_not_escalate_a_harmless_new_message(cfg):
+    conn = db.connect(":memory:")
+    _setup_sent(conn)
+    replies.store_if_reply(conn, replies.parse_incoming(_raw_reply(
+        "Which stack do you use?\n\nOn Mon, 1 Jan 2026 at 10:00, Bruno <b@x.pt> wrote:\n> my salary expectations are 70k")))
+    assert replies.process(conn, cfg, FakeLLM())["draft_ready"] == 1
+
+
+def test_scheduling_still_waits_for_you_when_the_classifier_says_so(cfg):
+    conn = db.connect(":memory:")
+    _setup_sent(conn)
+    replies.store_if_reply(conn, replies.parse_incoming(_raw_reply("Can you do Tuesday at 3pm?")))
+    llm = FakeLLM(classify={"category": "interview_request", "summary": "call", "needs_candidate_decision": True})
+    assert replies.process(conn, cfg, llm)["needs_you"] == 1
+    assert conn.execute("SELECT draft_body FROM messages WHERE direction='in'").fetchone()["draft_body"] == ""
